@@ -1,16 +1,16 @@
 [build-system]
-requires = ["setuptools==68.1.2", "wheel==0.45.1"]
+requires = ["setuptools==84.2.1", "wheel==0.48.0", "packaging==26.4"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-data-collector"
-version = "0.3.0"
+version = "0.3.1"
 description = "웹 데이터 수집기 — 웹 목록 수집과 Excel 저장"
-requires-python = ">=3.10"
+requires-python = ">=3.11.5"
 authors = [{name = "SIONLAB"}]
-license = {text = "MIT"}
+license = "MIT"
 readme = "README.md"
-dependencies = ["beautifulsoup4==4.15.0", "openpyxl==3.1.5"]
+dependencies = ["beautifulsoup4==4.15.0", "soupsieve==4.1.4", "openpyxl==3.1.5"]
 
 [project.optional-dependencies]
 browser = ["playwright==1.61.0"]

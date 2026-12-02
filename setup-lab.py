@@ -6,11 +6,15 @@ import shutil
 import subprocess
 import sys
 import venv
+
+if sys.version_info < (3, 11, 5):
+    raise SystemExit('web-data-collector requires Python 3.11.5 or later.')
+
 root = Path(__file__).resolve().parent
 location = root / '.venv'
 python = location / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
 if importlib.util.find_spec('ensurepip'):
-    venv.EnvBuilder(with_pip=True).create(location)
+    venv.EnvBuilder(with_pip=True, symlinks=sys.platform != 'win32').create(location)
     installer = [str(python), '-m', 'pip']
 else:
     uv = shutil.which('uv')

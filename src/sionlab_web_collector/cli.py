@@ -3,11 +3,12 @@ import argparse
 import json
 import sqlite3
 from pathlib import Path
-from .core import CollectorError, collect, load_records, verify_job
+from . import __version__
+from .core import CollectorError, canonical, collect, verify_job
 from .exporting import export_job, read_xlsx
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='web-data-collector', description='웹 데이터 수집기 0.3.0 — 웹 목록 수집과 Excel 저장')
+    parser = argparse.ArgumentParser(prog='web-data-collector', description=f'웹 데이터 수집기 {__version__} — 웹 목록 수집과 Excel 저장')
     sub = parser.add_subparsers(dest='command', required=True)
     for command in ('crawl', 'resume'):
         item = sub.add_parser(command)
@@ -31,9 +32,13 @@ def main(argv=None):
             result = export_job(args.job, args.output, mode=args.xlsx_mode, sheet=args.sheet)
             code = 0
         else:
-            result = verify_job(args.job)
+            result = verify_job(args.job, include_records=bool(args.xlsx))
             if args.xlsx:
-                result['xlsx_matches'] = read_xlsx(args.xlsx) == load_records(args.job)
+                expected = result.pop('records')
+                restored = read_xlsx(args.xlsx)
+                result['xlsx_matches'] = len(restored) == len(expected) and all(
+                    canonical(actual) == canonical(original) for actual, original in zip(restored, expected)
+                )
                 result['valid'] = result['valid'] and result['xlsx_matches']
             code = 0 if result['valid'] else 2
         print(json.dumps(result, ensure_ascii=False))

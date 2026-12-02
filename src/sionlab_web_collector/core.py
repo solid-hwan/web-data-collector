@@ -1,6 +1,10 @@
 """Sequential collection with transactionally durable page queues."""
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import codecs
+from email.message import Message
+from itertools import chain
+import math
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -12,6 +16,7 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
 from bs4 import BeautifulSoup
+from . import __version__
 
 class CollectorError(Exception):
     pass
@@ -25,11 +30,26 @@ def canonical(value):
 def config_hash(config):
     return hashlib.sha256(canonical(config).encode()).hexdigest()
 
+def _origin(url):
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise CollectorError('invalid_url') from None
+    if not parts.hostname:
+        raise CollectorError('invalid_url')
+    if parts.username is not None or parts.password is not None:
+        raise CollectorError('url_credentials_not_supported')
+    default_port = 443 if parts.scheme == 'https' else 80
+    return parts.scheme, parts.hostname, default_port if port is None else port
+
+
 def validate_config(config):
     if not isinstance(config, dict):
         raise CollectorError('config must be an object')
     if urlsplit(config.get('start_url', '')).scheme not in ('http', 'https'):
         raise CollectorError('start_url must use http or https')
+    _origin(config['start_url'])
     if not config.get('item_selector') or not isinstance(config.get('fields'), dict) or not config['fields']:
         raise CollectorError('item_selector and fields are required')
     keys = config.get('unique_key', [])
@@ -108,14 +128,44 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+def decode_html(data, header_charset):
+    # HTML BOM overrides HTTP, HTTP overrides an early HTML meta declaration.
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        charset = 'utf-32'
+    elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        charset = 'utf-16'
+    elif data.startswith(codecs.BOM_UTF8):
+        charset = 'utf-8-sig'
+    else:
+        charset = header_charset
+        if not charset and b'<meta' in data[:1024].lower():
+            prefix = BeautifulSoup(data[:1024].decode('latin-1'), 'html.parser')
+            for meta in prefix.find_all('meta'):
+                charset = meta.get('charset')
+                if not charset and str(meta.get('http-equiv', '')).strip().lower() == 'content-type':
+                    declaration = Message()
+                    declaration['Content-Type'] = meta.get('content', '')
+                    charset = declaration.get_content_charset()
+                if charset:
+                    break
+    try:
+        codec = codecs.lookup((charset or 'utf-8').strip()).name
+        # Web pages labeled EUC-KR routinely use the Windows Korean extension.
+        return data.decode('cp949' if codec == 'euc_kr' else codec)
+    except LookupError:
+        raise CollectorError('unsupported_page_charset') from None
+    except UnicodeError:
+        raise CollectorError('page_decode_failed') from None
+
+
 class HTTPAdapter:
     def fetch(self, url):
         try:
-            with build_opener(NoRedirect()).open(Request(url, headers={'User-Agent': 'SIONLAB-Web-Collector/0.2.0'}), timeout=30) as response:
+            with build_opener(NoRedirect()).open(Request(url, headers={'User-Agent': f'SIONLAB-Web-Collector/{__version__}'}), timeout=30) as response:
                 data = response.read(10_000_001)
                 if len(data) > 10_000_000:
                     raise CollectorError('page_too_large')
-                html = data.decode(response.headers.get_content_charset() or 'utf-8', errors='replace')
+                html = decode_html(data, response.headers.get_content_charset())
                 check_block(response.status, html)
                 return html, response.url
         except HTTPError as exc:
@@ -204,20 +254,74 @@ class PlaywrightAdapter:
             finally:
                 browser.close()
 
+MAX_NUMERIC_CHARS = 100_000
+
+
+class NumberTooLong(ValueError):
+    pass
+
+
+NUMBER = re.compile(r'[+-]?(?:(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+
+
+def _nonfinite(value):
+    raise ValueError('nonfinite')
+
+
+def _json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('nonfinite')
+    return number
+
+
 def normalize(raw, kind, url):
     if kind == 'text':
         return ' '.join(raw.split())
     if kind == 'url':
         return urljoin(url, raw)
     if kind == 'json':
-        return json.loads(raw)
-    value = raw.strip().replace(',', '')
-    number = Decimal(value)
-    if not number.is_finite():
-        raise ValueError('nonfinite')
-    if kind == 'integer' and number != number.to_integral_value():
-        raise ValueError('fractional_integer')
+        return json.loads(raw, parse_constant=_nonfinite, parse_float=_json_float)
+    value = raw.strip()
+    if len(value) > MAX_NUMERIC_CHARS:
+        raise NumberTooLong
+    if not NUMBER.fullmatch(value):
+        raise ValueError('invalid_number')
+    number = Decimal(value.replace(',', ''))
+    if kind == 'integer':
+        integer = number.to_integral_value()
+        if number != integer:
+            raise ValueError('fractional_integer')
+        if not integer:
+            return '0'
+        number = integer
+    exponent = number.as_tuple().exponent
+    whole_chars = 1 if number.is_zero() else max(1, number.adjusted() + 1)
+    fraction_chars = 1 - exponent if exponent < 0 else 0
+    if whole_chars + fraction_chars + int(number.is_signed()) > MAX_NUMERIC_CHARS:
+        raise NumberTooLong
     return format(number, 'f')  # Monetary precision never passes through float.
+
+def _field(raw, kind, url):
+    raw = str(raw) if raw is not None else None
+    if raw is None:
+        return {'raw': None, 'normalized': None, 'missing_reason': 'element_or_attribute_missing'}
+    if not raw.strip():
+        return {'raw': raw, 'normalized': None, 'missing_reason': 'empty_text'}
+    try:
+        return {'raw': raw, 'normalized': normalize(raw, kind, url), 'missing_reason': None}
+    except NumberTooLong:
+        return {'raw': raw, 'normalized': None, 'missing_reason': 'number_too_long'}
+    except (ValueError, InvalidOperation, TypeError):
+        return {'raw': raw, 'normalized': None, 'missing_reason': 'normalization_failed'}
+
+
+def _identity(fields, keys):
+    values = [fields[name]['normalized'] for name in ([keys] if isinstance(keys, str) else keys)]
+    if any(value is None or isinstance(value, str) and not value.strip() for value in values):
+        return None
+    return canonical(values)
+
 
 def parse_page(html, url, config):
     soup = BeautifulSoup(html, 'html.parser')
@@ -227,23 +331,13 @@ def parse_page(html, url, config):
         for name, spec in config['fields'].items():
             node = item if spec['selector'] == ':self' else item.select_one(spec['selector'])
             raw = None if node is None else (node.get(spec['attribute']) if spec.get('attribute') else node.get_text())
-            if raw is None or raw == '':
-                fields[name] = {'raw': raw, 'normalized': None, 'missing_reason': 'element_or_attribute_missing' if raw is None else 'empty_text'}
-            else:
-                raw = str(raw)
-                try:
-                    fields[name] = {'raw': raw, 'normalized': normalize(raw, spec.get('normalize', 'text'), url), 'missing_reason': None}
-                except (ValueError, InvalidOperation, TypeError):
-                    fields[name] = {'raw': raw, 'normalized': None, 'missing_reason': 'normalization_failed'}
-        keys = config['unique_key']
-        keys = [keys] if isinstance(keys, str) else keys
-        identity = [fields[key]['normalized'] for key in keys]
-        rows.append({'identity': None if any(x is None for x in identity) else canonical(identity), 'source_url': url, 'fields': fields})
+            fields[name] = _field(raw, spec.get('normalize', 'text'), url)
+        rows.append({'identity': _identity(fields, config['unique_key']), 'source_url': url, 'fields': fields})
     next_node = soup.select_one(config['next_selector']) if config.get('next_selector') else None
     next_url = urljoin(url, next_node.get('href', '')) if next_node is not None and next_node.get('href') else None
     if next_url and urlsplit(next_url).scheme not in ('http', 'https'):
         raise CollectorError('unsupported_next_url')
-    if next_url and urlsplit(next_url).netloc != urlsplit(config['start_url']).netloc:
+    if next_url and _origin(next_url) != _origin(config['start_url']):
         raise CollectorError('cross_origin_next_url')
     return rows, next_url
 
@@ -256,6 +350,16 @@ def status(db):
             'completed_pages': db.execute('SELECT COUNT(*) FROM pages').fetchone()[0],
             'next_url': get_meta(db, 'next_url'), 'pending_items': len((get_meta(db, 'pending') or {}).get('rows', [])),
             'partial': get_meta(db, 'status') != 'complete' or get_meta(db, 'missing_keys', 0) > 0}
+
+def _check_legacy_normalization(db, config):
+    pending = get_meta(db, 'pending') or {}
+    persisted = db.execute('SELECT payload FROM records UNION ALL SELECT payload FROM rejected')
+    for row in chain((json.loads(payload) for payload, in persisted), pending.get('rows', [])):
+        fields = {name: _field(row['fields'][name]['raw'], spec.get('normalize', 'text'), row['source_url'])
+                  for name, spec in config['fields'].items()}
+        if fields != row['fields'] or _identity(fields, config['unique_key']) != row['identity']:
+            raise CollectorError('legacy_normalization_requires_new_job')
+
 
 def collect(path, config=None, *, resume=False, adapter=None, checkpoint_hook=None, sleep=time.sleep):
     path = Path(path)
@@ -277,11 +381,16 @@ def collect(path, config=None, *, resume=False, adapter=None, checkpoint_hook=No
                     raise CollectorError('job_not_initialized')
                 validate_config(config)
                 with db:
+                    set_meta(db, 'normalization_version', 2)
                     set_meta(db, 'config', config)
                     set_meta(db, 'config_hash', config_hash(config))
                     set_meta(db, 'next_url', config['start_url'])
             if get_meta(db, 'status') == 'complete':
                 return status(db)
+            if get_meta(db, 'normalization_version') != 2:
+                _check_legacy_normalization(db, config)
+                with db:
+                    set_meta(db, 'normalization_version', 2)
             adapter = adapter or (PlaywrightAdapter(config.get('requests_per_second', 1), config['item_selector']) if config.get('adapter') == 'playwright' else HTTPAdapter())
             used_pages, used_items = 0, 0
             max_pages, max_items = config.get('max_pages', 2), config.get('max_items', 50)
@@ -354,20 +463,33 @@ def collect(path, config=None, *, resume=False, adapter=None, checkpoint_hook=No
         finally:
             db.close()
 
-def load_records(path):
-    if not Path(path).is_file():
-        raise CollectorError('job_not_found')
-    with sqlite3.connect(f'file:{Path(path).resolve()}?mode=ro', uri=True) as db:
-        return [json.loads(row[0]) for row in db.execute('SELECT payload FROM records ORDER BY rowid')]
+def _read_records(db):
+    return [json.loads(row[0]) for row in db.execute('SELECT payload FROM records ORDER BY rowid')]
 
-def verify_job(path):
+
+def _read_connection(path):
+    path = Path(path)
+    if not path.is_file():
+        raise CollectorError('job_not_found')
+    return sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+
+
+def load_records(path):
+    with closing(_read_connection(path)) as db:
+        return _read_records(db)
+
+
+def verify_job(path, *, include_records=False):
     if not Path(path).is_file():
         raise CollectorError('job_not_found')
-    with job_lock(path), sqlite3.connect(f'file:{Path(path).resolve()}?mode=ro', uri=True) as db:
+    with job_lock(path), closing(_read_connection(path)) as db:
+        db.execute('BEGIN')
         result = status(db)
         integrity = db.execute('PRAGMA integrity_check').fetchone()[0]
         config = get_meta(db, 'config')
         valid = integrity == 'ok' and config is not None and config_hash(config) == get_meta(db, 'config_hash')
         valid = valid and result['read_count'] == result['stored_count'] + result['duplicate_count'] + result['missing_key_count']
         result.update({'valid': bool(valid), 'sqlite_integrity': integrity})
+        if include_records:
+            result['records'] = _read_records(db)
         return result

@@ -1,6 +1,7 @@
 """JSON-valued spreadsheet cells preserve types and avoid formula interpretation."""
 from __future__ import annotations
 import csv
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,9 +9,12 @@ from pathlib import Path
 import re
 import sqlite3
 from urllib.parse import urlsplit
+from zipfile import BadZipFile
+from zlib import error as CompressionError
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill
+from openpyxl.utils.exceptions import InvalidFileException
 from .core import CollectorError, canonical, load_records, job_lock, status, get_meta
 
 OVERFLOW = '@sionlab-overflow:'
@@ -52,6 +56,14 @@ def string_cells(sheet, values):
         result.append(cell)
     return result
 
+def store_json_text(overflow, reference, text):
+    if len(text) <= 30000:
+        return text
+    for part, start in enumerate(range(0, len(text), 30000)):
+        overflow.append(string_cells(overflow, [reference, part, text[start:start+30000]]))
+    return OVERFLOW + reference
+
+
 def readable_cell(sheet, value, *, header=False):
     if value is None:
         text = ''
@@ -89,12 +101,15 @@ def export_rows(rows, output, *, mode='normal', sheet='Data', context=None):
     elif kind in ('.csv', '.xlsx'):
         columns = columns_for(rows)
         if kind == '.csv':
+            sidecar = target.with_suffix('.csv.columns.json')
+            if same_file(target, sidecar):
+                raise CollectorError('export_outputs_overlap')
             with target.open('w', newline='', encoding='utf-8-sig') as stream:
                 writer = csv.writer(stream)
                 writer.writerow([column[0] for column in columns])
                 for row in rows:
                     writer.writerow([safe_json(resolve(row, path)) for _, path in columns])
-            target.with_suffix('.csv.columns.json').write_text(canonical(columns), encoding='utf-8')
+            sidecar.write_text(canonical(columns), encoding='utf-8')
         else:
             if mode not in ('normal', 'write-only'):
                 raise CollectorError('xlsx_mode must be normal or write-only')
@@ -107,18 +122,14 @@ def export_rows(rows, output, *, mode='normal', sheet='Data', context=None):
             data.append(string_cells(data, [name for name, _ in columns]))
             overflow.append(string_cells(overflow, ['reference', 'part', 'json_chunk']))
             mapping.append(string_cells(mapping, ['header', 'path_json']))
-            for name, path in columns:
-                mapping.append(string_cells(mapping, [name, safe_json(path)]))
+            for index, (name, path) in enumerate(columns):
+                path_text = store_json_text(overflow, f'column:{index}', safe_json(path))
+                mapping.append(string_cells(mapping, [name, path_text]))
             for row_index, row in enumerate(rows, 2):
                 values = []
                 for col_index, (_, path) in enumerate(columns, 1):
                     value = safe_json(resolve(row, path))
-                    if len(value) > 30000:
-                        reference = f'{row_index}:{col_index}'
-                        for part, start in enumerate(range(0, len(value), 30000)):
-                            overflow.append(string_cells(overflow, [reference, part, value[start:start+30000]]))
-                        value = OVERFLOW + reference
-                    values.append(value)
+                    values.append(store_json_text(overflow, f'{row_index}:{col_index}', value))
                 data.append(string_cells(data, values))
             overview = book.create_sheet('Overview')
             metadata = book.create_sheet('Collection')
@@ -141,8 +152,9 @@ def export_rows(rows, output, *, mode='normal', sheet='Data', context=None):
                      'overview_note': '보기는 정규화값. 빈칸의 사유와 원문은 데이터 시트, 긴 값은 _overflow에 보존.'}
             metadata.column_dimensions['A'].width = 28
             metadata.column_dimensions['B'].width = 100
-            for key, value in scope.items():
-                metadata.append(string_cells(metadata, [key, safe_json(value)]))
+            for index, (key, value) in enumerate(scope.items()):
+                text = store_json_text(overflow, f'collection:{index}', safe_json(value))
+                metadata.append(string_cells(metadata, [key, text]))
             book.active = book.sheetnames.index('Overview')
             book.save(target)
     else:
@@ -151,43 +163,80 @@ def export_rows(rows, output, *, mode='normal', sheet='Data', context=None):
             'cell_encoding': 'JSON values; XLSX long values use _overflow chunks' if kind != '.jsonl' else 'JSONL', 'xlsx_mode': mode if kind == '.xlsx' else None}
 
 def read_xlsx(path):
-    book = load_workbook(path, read_only=True, data_only=False)
+    book = None
     try:
-        columns = [(row[0], json.loads(row[1])) for row in book['_columns'].iter_rows(min_row=2, values_only=True)]
+        book = load_workbook(path, read_only=True, data_only=False)
+        chunks = {}
+        for reference, part, value in book['_overflow'].iter_rows(min_row=2, values_only=True):
+            chunks.setdefault(reference, []).append((int(part), value))
+
+        def restored_json(text):
+            if not isinstance(text, str):
+                raise CollectorError('missing_or_invalid_spreadsheet_cell')
+            if text.startswith(OVERFLOW):
+                parts = sorted(chunks[text[len(OVERFLOW):]])
+                if [part for part, _ in parts] != list(range(len(parts))):
+                    raise CollectorError('overflow_chunk_sequence_mismatch')
+                text = ''.join(chunk for _, chunk in parts)
+            return json.loads(text)
+
+        columns = [(name, restored_json(path_text)) for name, path_text
+                   in book['_columns'].iter_rows(min_row=2, values_only=True)]
         headers = tuple(name for name, _ in columns)
         data = next((book[name] for name in book.sheetnames if name not in ('_overflow', '_columns')
                      and next(book[name].iter_rows(values_only=True), ()) == headers), None)
         if data is None:
             raise CollectorError('data_sheet_headers_do_not_match_columns')
-        chunks = {}
-        for reference, part, value in book['_overflow'].iter_rows(min_row=2, values_only=True):
-            chunks.setdefault(reference, []).append((int(part), value))
         rows = []
         for values in data.iter_rows(min_row=2, values_only=True):
             row = {'fields': {}}
+            if len(values) != len(columns):
+                raise CollectorError('spreadsheet_row_width_mismatch')
             for (_, route), value in zip(columns, values):
-                if value is None:
-                    raise CollectorError('missing spreadsheet cell')
-                if value.startswith(OVERFLOW):
-                    reference = value[len(OVERFLOW):]
-                    parts = sorted(chunks[reference])
-                    if [p[0] for p in parts] != list(range(len(parts))):
-                        raise CollectorError('overflow chunk sequence mismatch')
-                    value = ''.join(p[1] for p in parts)
-                decoded = json.loads(value)
+                decoded = restored_json(value)
                 cursor = row
                 for key in route[:-1]:
                     cursor = cursor.setdefault(key, {})
                 cursor[route[-1]] = decoded
             rows.append(row)
         return rows
+    except (BadZipFile, InvalidFileException, CompressionError, EOFError, SyntaxError,
+            KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+        raise CollectorError('invalid_or_damaged_xlsx') from exc
     finally:
-        book.close()
+        if book is not None:
+            book.close()
+
+
+def same_file(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def check_export_paths(job, output):
+    source = Path(job)
+    target = Path(output)
+    outputs = [target]
+    if target.suffix.lower() == '.csv':
+        outputs.append(target.with_suffix('.csv.columns.json'))
+    # SQLite sidecars use the database's resolved path; the application lock
+    # also follows the job path as supplied by the caller.
+    protected = [source, Path(str(source) + '.lock')]
+    for suffix in ('-wal', '-shm', '-journal', '.lock'):
+        protected.append(Path(str(source.resolve()) + suffix))
+    if any(same_file(dest, item) for dest in outputs for item in protected):
+        raise CollectorError('export_would_overwrite_job')
+
 
 def export_job(job, output, **kwargs):
+    check_export_paths(job, output)
     with job_lock(job):
         rows = load_records(job)
-        with sqlite3.connect(f'file:{Path(job).resolve()}?mode=ro', uri=True) as db:
+        with closing(sqlite3.connect(Path(job).resolve().as_uri() + '?mode=ro', uri=True)) as db:
             source = status(db)
             config = get_meta(db, 'config')
             last_request = get_meta(db, 'last_request')

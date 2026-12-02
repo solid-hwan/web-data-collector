@@ -1,4 +1,4 @@
-# 웹 데이터 수집기 0.3.0
+# 웹 데이터 수집기 0.3.1
 
 **웹 목록 수집과 Excel 저장**을 위한 MIT 라이선스 Python 도구입니다. 공개 저장소·패키지·실행 명령은 `web-data-collector`입니다. 제작자·저작권자는 SIONLAB입니다.
 
@@ -39,7 +39,7 @@ flowchart LR
 
 ## 빠른 시작
 
-Python 3.10 이상과 Linux/macOS 파일 잠금(`fcntl`)이 필요합니다. 네이티브 Windows는 미지원이며 WSL에서 실행할 수 있습니다. CI는 Ubuntu Python 3.11·3.12에서 실행합니다.
+Python 3.11.5 이상과 Linux/macOS 파일 잠금(`fcntl`)이 필요합니다. 네이티브 Windows는 미지원이며 WSL에서 실행할 수 있습니다. 지원 하한은 기본 설치에서 CSS 선택자를 처리하는 Soup Sieve의 Python 요구 버전에 맞췄습니다.
 
 ```bash
 git clone https://github.com/solid-hwan/web-data-collector.git
